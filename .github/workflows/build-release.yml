@@ -27,8 +27,6 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     permissions:
-      # GitHub only lists draft releases for callers with push access.
-      # Preparation performs reads only, but must see the same releases as publish.
       contents: write
     outputs:
       source_sha: ${{ steps.plan.outputs.source_sha }}
@@ -61,11 +59,115 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    uses: ./.github/workflows/build-package.yml
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
-    with:
-      plan: ${{ needs.prepare.outputs.plan }}
-      target: ${{ toJSON(matrix) }}
-    secrets:
-      XCEF_AUTOMATION_TOKEN: ${{ secrets.XCEF_AUTOMATION_TOKEN }}
+    env:
+      BUILD_PLAN: ${{ needs.prepare.outputs.plan }}
+      BUILD_TARGET: ${{ toJSON(matrix) }}
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v6
+        with:
+          repository: x-cef/XCef
+          token: ${{ secrets.XCEF_AUTOMATION_TOKEN }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - name: Resolve dependencies
+        id: dependencies
+        env:
+          CEF_VERSION: ${{ matrix.cef_version }}
+        shell: bash
+        run: python source/scripts/resolve_dependency_versions.py --cef-sdk-version "$CEF_VERSION" --ci-output
+      # Cache only the archive, not a duplicate extracted SDK. CMake extracts it.
+      - name: Cache CEF archive
+        uses: actions/cache@v5
+        with:
+          path: source/.build/${{ matrix.platform }}.${{ matrix.architecture }}/_deps/cef_binary_${{ matrix.cef_version }}_*.tar.bz2
+          key: cef-archive-v1-${{ runner.os }}-${{ matrix.architecture }}-${{ matrix.cef_version }}
+      # Independent source caches avoid invalidating every library on one upgrade.
+      # Never cache toolchain-dependent CMake build/subbuild directories.
+      - name: Cache Boost sources
+        uses: actions/cache@v5
+        with:
+          path: source/.build/${{ matrix.platform }}.${{ matrix.architecture }}/_deps/boost-src
+          key: boost-src-v1-${{ runner.os }}-${{ matrix.architecture }}-${{ steps.dependencies.outputs.boost_version }}
+      - name: Cache msgpack sources
+        uses: actions/cache@v5
+        with:
+          path: source/.build/${{ matrix.platform }}.${{ matrix.architecture }}/_deps/msgpack-cxx-src
+          key: msgpack-src-v1-${{ runner.os }}-${{ matrix.architecture }}-${{ steps.dependencies.outputs.msgpack_version }}
+      - name: Cache spdlog sources
+        uses: actions/cache@v5
+        with:
+          path: source/.build/${{ matrix.platform }}.${{ matrix.architecture }}/_deps/spdlog-src
+          key: spdlog-src-v1-${{ runner.os }}-${{ matrix.architecture }}-${{ steps.dependencies.outputs.spdlog_version }}
+      - name: Initialize MSVC x64 environment
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - name: Install sccache for Windows Ninja preset
+        if: matrix.platform == 'windows'
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Verify Windows build tools
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Get-Command cl.exe, link.exe, rc.exe, ninja.exe, sccache.exe -ErrorAction Stop |
+            Select-Object Name, Source
+          "CC=cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX=cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          sccache --version
+          if ($LASTEXITCODE -ne 0) { throw 'sccache is not executable' }
+      - name: Build SDK and verify package metadata
+        shell: python
+        run: |
+          import json, os, subprocess, sys
+          from pathlib import Path
+          row = json.loads(os.environ['BUILD_TARGET'])
+          output = Path(os.environ['RUNNER_TEMP']) / 'xcefsdk'
+          command = [sys.executable, 'source/scripts/build_sdk.py',
+                     '--platform', row['platform'], '--arch', row['architecture'],
+                     '--configuration', 'Release', '--cef-sdk-version', row['cef_version'],
+                     '--output-dir', str(output)]
+          if row['platform'] == 'linux':
+              command.append('--install-system-dependencies')
+          if row.get('xcode_path'):
+              command.extend(['--xcode-path', row['xcode_path']])
+          subprocess.run(command, check=True)
+          subprocess.run([sys.executable, 'scripts/release.py', 'stage',
+                          '--packages', str(output / 'packages'), '--output', '.work/staged'], check=True)
+      - name: Show Windows compilation cache statistics
+        if: always() && matrix.platform == 'windows'
+        run: sccache --show-stats
+      - name: Upload verified SDK directly to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release.py upload --directory .work/staged
+
+  finalize:
+    needs: [prepare, package]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Update release catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_PLAN: ${{ needs.prepare.outputs.plan }}
+        run: python scripts/release.py finalize

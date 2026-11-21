@@ -31,28 +31,27 @@ Existing release updates require a mutable release with a valid `manifest.json`
 and the same XCef source repository, tag, and version. The source commit may change:
 selected assets are overwritten with the new build, while retained assets preserve
 their own source SHA, build SHA, and checksum. The catalog-level source SHA identifies
-the latest publisher; consumers should use each asset record for provenance. Preparation is
-read-only for every run; it never creates a draft or deletes assets. Finalization validates package metadata and checksums, uploads packages,
-and merges `build-plan.json`, `manifest.json`, and `SHA256SUMS`. Retained assets keep
-their original source commit, build commit, and checksum. Published releases retain their notes and
-publication state. Existing drafts with valid catalogs are automatically published
-only after package and catalog uploads succeed. Incomplete legacy drafts without a
-valid manifest must be reconciled before reuse. Replacing an SDK changes its checksum and can invalidate cached downloads.
+the latest uploader; consumers should use each asset record for provenance. Preparation
+validates inputs and creates an initial draft release only if no release exists for the
+tag yet. Each build job verifies its package metadata, checksum, and `.package` marker,
+then uploads the SDK ZIP and temporary metadata directly to the release without using
+GitHub Actions artifacts. Finalization runs once after the build matrix finishes,
+merges `build-plan.json`, `manifest.json`, and `SHA256SUMS`, removes the temporary
+per-package metadata JSON assets, and deletes an empty newly-created draft if every
+build in the run failed. Retained assets keep their original source commit, build
+commit, and checksum. Existing releases retain their notes and publication state: draft
+releases stay drafts and published releases stay published. Promoting a draft release
+to a published release is always performed manually from XCef Console or GitHub.
+Replacing an SDK changes its checksum and can invalidate cached downloads.
 
-One dispatch remains one workflow run. Each matrix row calls `build-package.yml`,
-which contains an independent build job and a publish job. Publish jobs use a
-per-tag concurrency group with `queue: max`, so waiting publishers are queued
-instead of replacing each other. The outer workflow retains its separate per-tag
-queue to prevent overlapping runs for the same release. Up to 32 packages in one
-run fit within GitHub's 100-pending-job queue limit.
-
-Inside the publish lock, finalization queries the release again and merges the
-latest catalog. The first successful package creates the formal release; later
-packages reuse it. Rerunning a successful publisher replaces the same asset without
-duplicating catalog entries. Build and publish failures remain visible in the run.
-GitHub uploads are separate operations, not an atomic transaction: interrupted
-uploads can require reconciling assets and catalogs before retrying. Avoid manual
-asset edits during publication. There is no draft or manual publish step.
+One dispatch remains one workflow run. The workflow uses a per-tag concurrency
+group with `queue: max` to prevent overlapping runs for the same release. Each matrix
+row builds and uploads its uniquely named SDK directly into the release in parallel,
+followed by a single `finalize` job that updates the release catalog. Build and upload
+failures remain visible in the run without blocking successful sibling targets. GitHub
+uploads are separate operations, not an atomic transaction: interrupted uploads can
+require reconciling assets and catalogs before retrying. Avoid manual asset edits while
+builds are running. Publishing a draft is always a manual step.
 
 The existing
 `repository_dispatch` source-tag event may omit `cef_packages` to build the configured

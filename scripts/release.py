@@ -1,4 +1,4 @@
-"""Build verified SDK catalogs and automatically publish or update releases."""
+"""Build verified SDK catalogs and create draft releases or update existing releases without changing publication state."""
 from __future__ import annotations
 
 import argparse
@@ -129,6 +129,24 @@ def release_info(tag):
     return next((r for page in pages for r in page if r['tag_name'] == tag), None)
 
 
+def release_assets(info):
+    pages = json.loads(run('gh', 'api', '--paginate', '--slurp',
+                          f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{info['id']}/assets?per_page=100"))
+    return {a['name']: a for page in pages for a in page}
+
+
+def release_notes_body(plan):
+    lines = [f"Source: [{plan['source_tag']}](https://github.com/{SOURCE_REPO}/tree/{plan['source_sha']})",
+             f"Source commit: `{plan['source_sha']}`", f"Build commit: `{plan['build_sha']}`",
+             '', 'Packages are uploaded independently after checksum verification.',
+             'See manifest.json for the current package inventory.',
+             'Build success is not a runtime compatibility certification.']
+    body = '\n\n'.join(lines[:6]) + '\n' + '\n'.join(lines[6:]) + '\n'
+    if plan.get('release_notes'):
+        body = plan['release_notes'] + '\n\n---\n\n' + body
+    return body
+
+
 def prepare(args):
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     payload = event.get('client_payload', {}) if os.environ['GITHUB_EVENT_NAME'] == 'repository_dispatch' else event.get('inputs', {})
@@ -146,13 +164,22 @@ def prepare(args):
     info = release_info(tag)
     if info:
         existing_state(info, plan)
-    # Fail before starting builds if the requested standard SDK is unavailable.
+    # Fail before starting builds or creating a draft if the requested standard SDK is unavailable.
     with urllib.request.urlopen('https://cef-builds.spotifycdn.com/index.json', timeout=90) as response:
         index = json.load(response)
     for row in rows:
         versions = index[row['cef_platform']]['versions']
         if not any(v.get('channel') == 'stable' and v['cef_version'] == row['cef_version'] and any(f['type'] == 'standard' and (not row.get('cef_package') or f['name'] == row['cef_package']) for f in v['files']) for v in versions):
             raise ValueError(f"Stable standard SDK unavailable: {row['key']} {row['cef_version']}")
+    if not info:
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / 'notes.md'
+            notes.write_text(release_notes_body(plan), encoding='utf-8')
+            run('gh', 'release', 'create', plan['release_tag'], '--draft',
+                '--target', plan['build_sha'], '--title', f"XCef {plan['xcef_version']}", '--notes-file', str(notes))
+        plan['created_draft'] = True
+    else:
+        plan['created_draft'] = False
     write_json('.work/build-plan.json', plan)
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
         for key, value in dict(source_sha=sha, release_tag=plan['release_tag'], matrix=json.dumps({'include': rows}), plan=json.dumps(plan)).items():
@@ -165,7 +192,7 @@ def sdk_filename(plan, row):
             f"{row['platform']}-{row['architecture']}.zip")
 
 
-def existing_state(info, plan):
+def existing_state(info, plan, replaced_sizes=None):
     if not info:
         raise ValueError('Asset update requires an existing release')
     if info.get('immutable'):
@@ -176,13 +203,13 @@ def existing_state(info, plan):
     identity = ('source_repository', 'source_tag', 'xcef_version', 'release_tag')
     if any(previous.get(key) != plan[key] for key in identity):
         raise ValueError('Release version or repository does not match the requested tag')
-    pages = json.loads(run('gh', 'api', '--paginate', '--slurp',
-                          f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{info['id']}/assets?per_page=100"))
-    remote = {a['name']: a for page in pages for a in page}
+    remote = release_assets(info)
+    replaced = replaced_sizes or {}
     seen = set()
     for asset in previous['assets']:
         name = asset['file']
-        if name in seen or name not in remote or remote[name]['size'] != asset['size']:
+        expected_size = replaced.get(name, asset['size'])
+        if name in seen or name not in remote or remote[name]['size'] != expected_size:
             raise ValueError('Existing release assets do not match manifest')
         seen.add(name)
     if {sdk_filename(previous, row) for row in previous['matrix']} != seen:
@@ -199,26 +226,6 @@ def write_catalog(plan, assets, directory):
     checksums = [f"{a['sha256']}  {a['file']}" for a in assets]
     checksums.append(f"{digest(directory / 'manifest.json')}  manifest.json")
     (directory / 'SHA256SUMS').write_text('\n'.join(checksums) + '\n', encoding='utf-8')
-
-
-def finalize_existing(info, plan, assets, directory):
-    previous, fingerprint = existing_state(info, plan)
-    merged = {a['file']: a for a in previous['assets']}
-    merged.update({a['file']: a for a in assets})
-    rows = {sdk_filename(plan, row): row for row in previous['matrix']}
-    rows.update({sdk_filename(plan, row): row for row in plan['matrix']})
-    catalog = {k: v for k, v in plan.items() if k != 'base_fingerprint'}
-    catalog['matrix'] = [rows[name] for name in sorted(rows)]
-    write_catalog(catalog, [merged[name] for name in sorted(merged)], directory)
-    # Upload packages first; never advertise new packages before they exist.
-    command = ['gh', 'release', 'upload', plan['release_tag'],
-               *(str(directory / a['file']) for a in assets), '--clobber']
-    run(*command)
-    write_json(directory / 'build-plan.json', catalog)
-    run('gh', 'release', 'upload', plan['release_tag'], str(directory / 'build-plan.json'),
-        str(directory / 'manifest.json'), str(directory / 'SHA256SUMS'), '--clobber')
-    if info['draft']:
-        run('gh', 'release', 'edit', plan['release_tag'], '--draft=false')
 
 
 def package_record_path(row, names):
@@ -301,33 +308,81 @@ def assemble(plan, directory):
     return assets
 
 
+def upload_package(args):
+    plan = json.loads(os.environ['BUILD_PLAN'])
+    row = json.loads(os.environ['BUILD_TARGET'])
+    if row not in plan['matrix']:
+        raise ValueError('Upload target is not in the build plan')
+    single_plan = dict(plan, matrix=[row])
+    assets = assemble(single_plan, args.directory)
+    directory = Path(args.directory)
+    zip_name = assets[0]['file']
+    meta_name = Path(zip_name).with_suffix('.json').name
+    run('gh', 'release', 'upload', plan['release_tag'],
+        str(directory / zip_name), str(directory / meta_name), '--clobber')
+
+
 def finalize(args):
     plan = json.loads(os.environ['BUILD_PLAN'])
-    if os.environ.get('BUILD_TARGET'):
-        row = json.loads(os.environ['BUILD_TARGET'])
-        if row not in plan['matrix']:
-            raise ValueError('Publish target is not in the build plan')
-        plan = dict(plan, matrix=[row])
-    assets = assemble(plan, args.directory)
     info = release_info(plan['release_tag'])
-    if info:
-        finalize_existing(info, plan, assets, Path(args.directory))
-        return
-    directory = Path(args.directory)
-    write_json(directory / 'build-plan.json', plan)
-    notes = directory / 'notes.md'
-    lines = [f"Source: [{plan['source_tag']}](https://github.com/{SOURCE_REPO}/tree/{plan['source_sha']})",
-             f"Source commit: `{plan['source_sha']}`", f"Build commit: `{plan['build_sha']}`",
-             '', 'Packages are published independently after checksum verification.',
-             'See manifest.json for the current package inventory.',
-             'Build success is not a runtime compatibility certification.']
-    body = '\n\n'.join(lines[:6]) + '\n' + '\n'.join(lines[6:]) + '\n'
-    if plan.get('release_notes'):
-        body = plan['release_notes'] + '\n\n---\n\n' + body
-    notes.write_text(body, encoding='utf-8')
-    run('gh', 'release', 'create', plan['release_tag'], *(str(directory / a['file']) for a in assets),
-        str(directory / 'build-plan.json'), str(directory / 'manifest.json'), str(directory / 'SHA256SUMS'),
-        '--target', plan['build_sha'], '--title', f"XCef {plan['xcef_version']}", '--notes-file', str(notes))
+    if not info:
+        if plan.get('created_draft'):
+            return
+        raise ValueError('Target release is missing')
+    if info.get('immutable'):
+        raise ValueError('Cannot update an immutable release')
+    remote = release_assets(info)
+    expected_rows = {sdk_filename(plan, row): row for row in plan['matrix']}
+    meta_files = [Path(name).with_suffix('.json').name for name in expected_rows
+                  if Path(name).with_suffix('.json').name in remote]
+    uploaded_assets = []
+    uploaded_rows = {}
+    cleanup_meta_ids = []
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for meta_name in sorted(meta_files):
+            run('gh', 'release', 'download', plan['release_tag'], '--pattern', meta_name, '--dir', str(directory))
+            item = json.loads((directory / meta_name).read_text(encoding='utf-8'))
+            zip_name = item.get('file')
+            if zip_name not in expected_rows:
+                continue
+            row = expected_rows[zip_name]
+            expected = dict(file=zip_name, source_sha=plan['source_sha'], build_sha=plan['build_sha'],
+                            xcef_version=plan['xcef_version'], cef_sdk_version=row['cef_version'],
+                            cef_major=row['cef_major'], platform=row['platform'], architecture=row['architecture'])
+            if any(item.get(k) != v for k, v in expected.items()):
+                continue
+            if zip_name not in remote or remote[zip_name]['size'] != item['size']:
+                raise ValueError(f'Uploaded release asset missing or size mismatch: {zip_name}')
+            uploaded_assets.append(item)
+            uploaded_rows[zip_name] = row
+            cleanup_meta_ids.append(remote[meta_name]['id'])
+
+        if not uploaded_assets:
+            if plan.get('created_draft') and info.get('draft'):
+                run('gh', 'release', 'delete', plan['release_tag'], '--yes')
+            return
+
+        catalog = {k: v for k, v in plan.items() if k not in ('base_fingerprint', 'created_draft')}
+        if 'manifest.json' in remote:
+            replaced_sizes = {a['file']: a['size'] for a in uploaded_assets}
+            previous, _ = existing_state(info, plan, replaced_sizes=replaced_sizes)
+            merged = {a['file']: a for a in previous['assets']}
+            merged.update({a['file']: a for a in uploaded_assets})
+            rows = {sdk_filename(plan, row): row for row in previous['matrix']}
+            rows.update(uploaded_rows)
+        else:
+            merged = {a['file']: a for a in uploaded_assets}
+            rows = dict(uploaded_rows)
+
+        catalog['matrix'] = [rows[name] for name in sorted(rows)]
+        write_catalog(catalog, [merged[name] for name in sorted(merged)], directory)
+        write_json(directory / 'build-plan.json', catalog)
+        run('gh', 'release', 'upload', plan['release_tag'], str(directory / 'build-plan.json'),
+            str(directory / 'manifest.json'), str(directory / 'SHA256SUMS'), '--clobber')
+        for asset_id in cleanup_meta_ids:
+            run('gh', 'api', '--method', 'DELETE',
+                f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/assets/{asset_id}")
 
 
 def main():
@@ -338,13 +393,16 @@ def main():
     stage = commands.add_parser('stage')
     stage.add_argument('--packages', required=True)
     stage.add_argument('--output', required=True)
-    final = commands.add_parser('finalize')
-    final.add_argument('--directory', required=True)
+    upload = commands.add_parser('upload')
+    upload.add_argument('--directory', required=True)
+    commands.add_parser('finalize')
     args = parser.parse_args()
     if args.command == 'prepare':
         prepare(args)
     elif args.command == 'stage':
         stage_package(json.loads(os.environ['BUILD_PLAN']), json.loads(os.environ['BUILD_TARGET']), args.packages, args.output)
+    elif args.command == 'upload':
+        upload_package(args)
     else:
         finalize(args)
 

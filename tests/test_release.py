@@ -263,140 +263,131 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'do not match manifest'):
                 release.existing_state(dict(id=1, draft=False), plan)
 
-    def test_append_merges_catalog_and_preserves_old_provenance(self):
-        output, assets, previous, _ = self.published_fixture()
-        old_row = self.rows[1]
-        old = dict(assets[0], file=release.sdk_filename(self.plan, old_row),
-                   platform=old_row['platform'], architecture=old_row['architecture'], build_sha='c' * 40, source_sha='d' * 40)
-        previous = dict(previous, assets=[old], matrix=[old_row])
-        plan = dict(self.plan, base_fingerprint='snapshot')
-        with patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
-             patch.object(release, 'run') as command:
-            release.finalize_existing({'draft': False}, plan, assets, output)
-        catalog = json.loads((output / 'manifest.json').read_text())
-        self.assertEqual({a['file']: a for a in catalog['assets']}, {old['file']: old, assets[0]['file']: assets[0]})
-        self.assertEqual(len(catalog['matrix']), 2)
-        self.assertNotIn('base_fingerprint', catalog)
-        self.assertEqual(json.loads((output / 'build-plan.json').read_text())['matrix'], catalog['matrix'])
-        self.assertIn(f"{old['sha256']}  {old['file']}", (output / 'SHA256SUMS').read_text())
-        calls = [c.args for c in command.call_args_list]
-        self.assertEqual(len(calls), 2)
-        self.assertIn('--clobber', calls[0])
-        self.assertNotIn(str(output / old['file']), calls[0])
-        self.assertIn('--clobber', calls[1])
-
-    def test_overwrite_replaces_metadata_without_duplicate(self):
-        output, assets, previous, _ = self.published_fixture()
-        previous['assets'] = [dict(assets[0], sha256='old', build_sha='c' * 40, source_sha='d' * 40)]
-        plan = dict(self.plan, base_fingerprint='snapshot')
-        with patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
-             patch.object(release, 'run') as command:
-            release.finalize_existing({'draft': False}, plan, assets, output)
-        self.assertEqual(json.loads((output / 'manifest.json').read_text())['assets'], assets)
-        self.assertIn('--clobber', command.call_args_list[0].args)
-
-    def test_publish_merges_latest_state_after_another_package(self):
-        output, assets, previous, _ = self.published_fixture()
-        plan = dict(self.plan, base_fingerprint='before')
-        with patch.object(release, 'existing_state', return_value=(previous, 'after')), \
-             patch.object(release, 'run') as command:
-            release.finalize_existing({'draft': False}, plan, assets, output)
-            self.assertEqual(command.call_count, 2)
-
-    def test_failed_package_upload_does_not_upload_catalog(self):
-        output, assets, previous, _ = self.published_fixture()
-        plan = dict(self.plan, base_fingerprint='snapshot')
-        with patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
-             patch.object(release, 'run', side_effect=OSError('upload failed')) as command:
-            with self.assertRaises(OSError):
-                release.finalize_existing({'draft': False}, plan, assets, output)
-            self.assertEqual(command.call_count, 1)
-
-    def test_new_release_is_published_with_all_verified_assets(self):
-        output, assets, _, _ = self.published_fixture()
-        with patch.dict('os.environ', BUILD_PLAN=json.dumps(self.plan)), \
-             patch.object(release, 'release_info', return_value=None), \
-             patch.object(release, 'run') as command:
-            release.finalize(SimpleNamespace(directory=output))
-        args = command.call_args.args
-        self.assertEqual(command.call_count, 1)
-        self.assertEqual(args[:4], ('gh', 'release', 'create', 'v1.0.0'))
-        self.assertNotIn('--draft', args)
-        for name in (assets[0]['file'], 'build-plan.json', 'manifest.json', 'SHA256SUMS'):
-            self.assertIn(str(output / name), args)
-        self.assertEqual(json.loads((output / 'build-plan.json').read_text()), self.plan)
-
-    def test_new_release_includes_source_notes_and_build_provenance(self):
-        output, _, _, _ = self.published_fixture()
-        plan = dict(self.plan, release_notes='### Fixes\n\n- UTF-8 修复.\n- Preserve `code`.')
-        with patch.dict('os.environ', BUILD_PLAN=json.dumps(plan), BUILD_TARGET=''), \
-             patch.object(release, 'release_info', return_value=None), \
-             patch.object(release, 'run') as command:
-            release.finalize(SimpleNamespace(directory=output))
-        body = (output / 'notes.md').read_text(encoding='utf-8')
-        self.assertTrue(body.startswith(plan['release_notes'] + '\n\n---\n\n'))
-        self.assertIn(f"Source commit: `{plan['source_sha']}`", body)
-        self.assertIn(f"Build commit: `{plan['build_sha']}`", body)
-        args = command.call_args.args
-        self.assertEqual(args[args.index('--notes-file') + 1], str(output / 'notes.md'))
-
-    def test_existing_release_preserves_body_when_plan_has_notes(self):
-        output, assets, previous, _ = self.published_fixture()
-        plan = dict(self.plan, release_notes='New notes must not overwrite an existing body.')
-        for draft in (False, True):
-            with self.subTest(draft=draft), \
-                 patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
-                 patch.object(release, 'run') as command:
-                release.finalize_existing(dict(draft=draft, body='Existing custom notes.'), plan, assets, output)
-            edits = [c.args for c in command.call_args_list if c.args[:3] == ('gh', 'release', 'edit')]
-            self.assertEqual(edits, [('gh', 'release', 'edit', 'v1.0.0', '--draft=false')] if draft else [])
-
-    def test_single_package_publish_does_not_wait_for_full_matrix(self):
+    def test_upload_package_verifies_and_uploads_zip_and_metadata(self):
         output, assets, _, _ = self.published_fixture()
         plan = dict(self.plan, matrix=self.rows)
         with patch.dict('os.environ', BUILD_PLAN=json.dumps(plan), BUILD_TARGET=json.dumps(self.row)), \
-             patch.object(release, 'release_info', return_value=None), \
              patch.object(release, 'run') as command:
-            release.finalize(SimpleNamespace(directory=output))
-        self.assertEqual(json.loads((output / 'manifest.json').read_text())['matrix'], [self.row])
+            release.upload_package(SimpleNamespace(directory=output))
+        args = command.call_args.args
         self.assertEqual(command.call_count, 1)
+        self.assertEqual(args[:4], ('gh', 'release', 'upload', 'v1.0.0'))
+        self.assertIn(str(output / assets[0]['file']), args)
+        self.assertIn(str(output / Path(assets[0]['file']).with_suffix('.json').name), args)
+        self.assertIn('--clobber', args)
         invalid = dict(self.row, cef_version='invalid')
         with patch.dict('os.environ', BUILD_PLAN=json.dumps(plan), BUILD_TARGET=json.dumps(invalid)), \
              self.assertRaisesRegex(ValueError, 'not in the build plan'):
-            release.finalize(SimpleNamespace(directory=output))
+            release.upload_package(SimpleNamespace(directory=output))
 
-    def test_new_release_is_not_created_after_failed_validation(self):
+    def test_upload_package_rejects_corrupt_zip_before_upload(self):
         output, _, _, _ = self.published_fixture()
         next(output.glob('*.zip')).write_bytes(b'corrupt')
-        with patch.dict('os.environ', BUILD_PLAN=json.dumps(self.plan)), \
+        with patch.dict('os.environ', BUILD_PLAN=json.dumps(self.plan), BUILD_TARGET=json.dumps(self.row)), \
              patch.object(release, 'run') as command:
             with self.assertRaisesRegex(ValueError, 'checksum'):
-                release.finalize(SimpleNamespace(directory=output))
+                release.upload_package(SimpleNamespace(directory=output))
         command.assert_not_called()
 
-    def test_release_created_by_previous_package_is_reused(self):
-        output, _, _, _ = self.published_fixture()
-        with patch.dict('os.environ', BUILD_PLAN=json.dumps(self.plan)), \
-             patch.object(release, 'release_info', return_value={'draft': False}), \
-             patch.object(release, 'finalize_existing') as update:
-            release.finalize(SimpleNamespace(directory=output))
-        update.assert_called_once()
+    def test_finalize_new_draft_writes_catalog_and_deletes_temp_metadata(self):
+        output, assets, _, _ = self.published_fixture()
+        zip_name = assets[0]['file']
+        meta_name = Path(zip_name).with_suffix('.json').name
+        meta_text = (output / meta_name).read_text(encoding='utf-8')
+        remote = {
+            zip_name: dict(id=10, name=zip_name, size=assets[0]['size'], updated_at='now'),
+            meta_name: dict(id=11, name=meta_name, size=len(meta_text), updated_at='now'),
+        }
+        plan = dict(self.plan, created_draft=True)
+        uploaded_manifest = {}
 
-    def test_existing_draft_publishes_only_after_catalog_upload(self):
-        output, assets, previous, _ = self.published_fixture()
-        plan = dict(self.plan, base_fingerprint='snapshot')
-        with patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
+        def fake_run(*args):
+            if args[:3] == ('gh', 'release', 'download'):
+                Path(args[-1], meta_name).write_text(meta_text, encoding='utf-8')
+                return ''
+            if args[:3] == ('gh', 'release', 'upload'):
+                manifest_path = next(Path(a) for a in args if str(a).endswith('manifest.json'))
+                uploaded_manifest['data'] = json.loads(manifest_path.read_text(encoding='utf-8'))
+                return ''
+            return ''
+
+        with patch.dict('os.environ', GITHUB_REPOSITORY='x-cef/xcef-build', BUILD_PLAN=json.dumps(plan)), \
+             patch.object(release, 'release_info', return_value=dict(id=1, draft=True)), \
+             patch.object(release, 'release_assets', return_value=remote), \
+             patch.object(release, 'run', side_effect=fake_run) as command:
+            release.finalize(SimpleNamespace())
+        self.assertEqual(uploaded_manifest['data']['assets'], assets)
+        self.assertNotIn('created_draft', uploaded_manifest['data'])
+        calls = [c.args for c in command.call_args_list]
+        self.assertFalse(any(c[:3] == ('gh', 'release', 'edit') for c in calls))
+        self.assertIn(('gh', 'api', '--method', 'DELETE', 'repos/x-cef/xcef-build/releases/assets/11'), calls)
+
+    def test_finalize_deletes_empty_new_draft_when_all_builds_fail(self):
+        plan = dict(self.plan, created_draft=True)
+        with patch.dict('os.environ', GITHUB_REPOSITORY='x-cef/xcef-build', BUILD_PLAN=json.dumps(plan)), \
+             patch.object(release, 'release_info', return_value=dict(id=1, draft=True)), \
+             patch.object(release, 'release_assets', return_value={}), \
              patch.object(release, 'run') as command:
-            release.finalize_existing({'draft': True}, plan, assets, output)
-        self.assertEqual(command.call_args_list[-1].args, ('gh', 'release', 'edit', 'v1.0.0', '--draft=false'))
-        self.assertEqual(command.call_count, 3)
-        with patch.object(release, 'existing_state', return_value=(previous, 'snapshot')), \
-             patch.object(release, 'run', side_effect=['', OSError('catalog upload failed')]) as command:
-            with self.assertRaises(OSError):
-                release.finalize_existing({'draft': True}, plan, assets, output)
-        self.assertEqual(command.call_count, 2)
+            release.finalize(SimpleNamespace())
+        command.assert_called_once_with('gh', 'release', 'delete', 'v1.0.0', '--yes')
 
-    def test_prepare_update_is_read_only_and_filters_builds(self):
+    def test_finalize_existing_release_merges_append_and_overwrite_without_changing_state(self):
+        output, assets, previous, _ = self.published_fixture()
+        old_row = self.rows[1]
+        old_asset = dict(assets[0], file=release.sdk_filename(self.plan, old_row),
+                         platform=old_row['platform'], architecture=old_row['architecture'],
+                         size=999, build_sha='c' * 40, source_sha='d' * 40)
+        replaced_old = dict(assets[0], sha256='old', size=123, build_sha='c' * 40, source_sha='d' * 40)
+        previous = dict(previous, assets=[old_asset, replaced_old], matrix=[old_row, self.row])
+        zip_name = assets[0]['file']
+        meta_name = Path(zip_name).with_suffix('.json').name
+        meta_text = (output / meta_name).read_text(encoding='utf-8')
+        remote = {
+            old_asset['file']: dict(id=1, name=old_asset['file'], size=old_asset['size'], updated_at='old'),
+            zip_name: dict(id=2, name=zip_name, size=assets[0]['size'], updated_at='new'),
+            meta_name: dict(id=3, name=meta_name, size=len(meta_text), updated_at='new'),
+            'manifest.json': dict(id=4, name='manifest.json', size=50, updated_at='old'),
+        }
+        for draft in (False, True):
+            uploaded_manifest = {}
+
+            def fake_run(*args):
+                if args[:3] == ('gh', 'release', 'download'):
+                    target_name = args[args.index('--pattern') + 1]
+                    if target_name == 'manifest.json':
+                        Path(args[-1], 'manifest.json').write_text(json.dumps(previous), encoding='utf-8')
+                    else:
+                        Path(args[-1], meta_name).write_text(meta_text, encoding='utf-8')
+                    return ''
+                if args[:3] == ('gh', 'release', 'upload'):
+                    manifest_path = next(Path(a) for a in args if str(a).endswith('manifest.json'))
+                    uploaded_manifest['data'] = json.loads(manifest_path.read_text(encoding='utf-8'))
+                    return ''
+                return ''
+
+            plan = dict(self.plan, created_draft=False)
+            with self.subTest(draft=draft), \
+                 patch.dict('os.environ', GITHUB_REPOSITORY='x-cef/xcef-build', BUILD_PLAN=json.dumps(plan)), \
+                 patch.object(release, 'release_info', return_value=dict(id=1, draft=draft)), \
+                 patch.object(release, 'release_assets', return_value=remote), \
+                 patch.object(release, 'run', side_effect=fake_run) as command:
+                release.finalize(SimpleNamespace())
+            by_file = {a['file']: a for a in uploaded_manifest['data']['assets']}
+            self.assertEqual(by_file, {old_asset['file']: old_asset, zip_name: assets[0]})
+            calls = [c.args for c in command.call_args_list]
+            self.assertFalse(any(c[:3] == ('gh', 'release', 'edit') for c in calls))
+            self.assertIn(('gh', 'api', '--method', 'DELETE', 'repos/x-cef/xcef-build/releases/assets/3'), calls)
+
+    def test_finalize_existing_release_untouched_when_no_builds_succeed(self):
+        plan = dict(self.plan, created_draft=False)
+        with patch.dict('os.environ', GITHUB_REPOSITORY='x-cef/xcef-build', BUILD_PLAN=json.dumps(plan)), \
+             patch.object(release, 'release_info', return_value=dict(id=1, draft=True)), \
+             patch.object(release, 'release_assets', return_value={'manifest.json': dict(id=1, name='manifest.json', size=10)}), \
+             patch.object(release, 'run') as command:
+            release.finalize(SimpleNamespace())
+        command.assert_not_called()
+
+    def test_prepare_creates_draft_when_missing_and_stays_read_only_when_existing(self):
         notes = '### Changes\n\n- Prepared from source.\n- Unicode: 修复.'
         (self.root / 'RELEASE_NOTES.md').write_text('## 1.0.0\n\n' + notes, encoding='utf-8')
         event = self.root / 'event.json'
@@ -415,9 +406,12 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release.urllib.request, 'urlopen', return_value=index_file.open('rb')), \
              patch.object(release, 'write_json'), patch.object(release, 'run') as command:
             release.prepare(SimpleNamespace(source=self.root))
+            command.assert_not_called()
             with patch.object(release, 'release_info', return_value=None), \
                  patch.object(release.urllib.request, 'urlopen', return_value=index_file.open('rb')):
                 release.prepare(SimpleNamespace(source=self.root))
+            create_args = command.call_args.args
+            self.assertEqual(create_args[:5], ('gh', 'release', 'create', 'v1.0.0', '--draft'))
             entry = index[self.row['cef_platform']]['versions'][0]
             for change in ('beta', 'wrong-file'):
                 entry['channel'] = 'beta' if change == 'beta' else 'stable'
@@ -426,12 +420,15 @@ class ReleaseTests(unittest.TestCase):
                 with patch.object(release.urllib.request, 'urlopen', return_value=index_file.open('rb')):
                     with self.assertRaisesRegex(ValueError, 'Stable standard SDK unavailable'):
                         release.prepare(SimpleNamespace(source=self.root))
-        command.assert_not_called()
-        plan = json.loads(next(line[5:] for line in output.read_text().splitlines() if line.startswith('plan=')))
-        self.assertEqual(plan['matrix'][0]['cef_package'], self.package_name(self.row))
-        self.assertEqual(plan['release_notes'], notes)
-        self.assertNotIn('base_fingerprint', plan)
-        self.assertNotIn('release_mode', plan)
+        plan_lines = [line[5:] for line in output.read_text().splitlines() if line.startswith('plan=')]
+        existing_plan = json.loads(plan_lines[0])
+        new_plan = json.loads(plan_lines[1])
+        self.assertFalse(existing_plan['created_draft'])
+        self.assertTrue(new_plan['created_draft'])
+        self.assertEqual(new_plan['matrix'][0]['cef_package'], self.package_name(self.row))
+        self.assertEqual(new_plan['release_notes'], notes)
+        self.assertNotIn('base_fingerprint', new_plan)
+        self.assertNotIn('release_mode', new_plan)
 
 
 if __name__ == '__main__':
